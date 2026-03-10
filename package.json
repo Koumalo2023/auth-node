@@ -1,0 +1,70 @@
+{
+  "name": "auth-nodejs-monorepo",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Monorepo pour le projet d'authentification Node.js avec API et frontend",
+  "packageManager": "pnpm@9.0.0",
+  "engines": {
+    "node": ">=20.0.0",
+    "pnpm": ">=9.0.0"
+  },
+  "scripts": {
+    "dev": "pnpm --parallel dev",
+    "build": "pnpm --recursive build",
+    "test": "pnpm --recursive test",
+    "lint": "pnpm --recursive lint",
+    "format": "pnpm --recursive format",
+    "type-check": "pnpm --recursive type-check",
+    "audit": "pnpm --recursive audit",
+    "clean": "pnpm --recursive clean",
+    "install:all": "pnpm install",
+    "docker:dev": "cd api && pnpm docker:dev",
+    "docker:down": "cd api && pnpm docker:down",
+    "preinstall": "npx only-allow pnpm",
+    "prepare": "husky install",
+    "size": "du -sh .pnpm-store && du -sh api/node_modules frontend/node_modules packages/types/node_modules 2>/dev/null || echo 'Calculating...'",
+    "deps:check": "pnpm outdated",
+    "deps:update": "pnpm update --latest",
+    "security:audit": "pnpm audit --audit-level=moderate",
+    "security:fix": "pnpm audit fix"
+  },
+  "keywords": [
+    "authentication",
+    "monorepo",
+    "nodejs",
+    "typescript",
+    "react",
+    "fastify"
+  ],
+  "author": "Auth Project Team",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/auth-project/auth-nodejs.git"
+  },
+  "bugs": {
+    "url": "https://github.com/auth-project/auth-nodejs/issues"
+  },
+  "homepage": "https://github.com/auth-project/auth-nodejs#readme",
+  "devDependencies": {
+    "@types/node": "^20.0.0",
+    "husky": "^9.0.0",
+    "lint-staged": "^15.0.0"
+  },
+  "lint-staged": {
+    "*.{js,ts,jsx,tsx}": [
+      "eslint --fix",
+      "prettier --write"
+    ],
+    "*.{json,md,yaml,yml}": [
+      "prettier --write"
+    ]
+  },
+  "pnpm": {
+    "overrides": {
+      "esbuild": "^0.24.0",
+      "tar": "^7.0.0",
+      "@tootallnate/once": "^3.0.1"
+    }
+  }
+}

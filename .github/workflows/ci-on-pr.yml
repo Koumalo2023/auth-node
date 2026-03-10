@@ -1,0 +1,195 @@
+name: CI on Pull Request
+
+on:
+  pull_request:
+    branches: [develop, staging]
+    types: [opened, synchronize, reopened]
+
+jobs:
+  validate:
+    name: Validate Changes
+    runs-on: ubuntu-latest
+    
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      
+      - name: Setup Environment
+        uses: ./.github/actions/setup
+      
+      # Qualité de code - Linting
+      - name: Lint API
+        run: |
+          cd api-auth-nodejs
+          npm run lint
+      
+      - name: Lint Frontend
+        run: |
+          cd front-auth-nodejs
+          npm run lint
+      
+      # Qualité de code - Type Checking
+      - name: Type Check API
+        run: |
+          cd api-auth-nodejs
+          npx tsc --noEmit
+      
+      - name: Type Check Frontend
+        run: |
+          cd front-auth-nodejs
+          npx tsc --noEmit
+      
+      # Tests
+      - name: Run API Tests
+        run: |
+          cd api-auth-nodejs
+          npm test -- --coverage --passWithNoTests
+      
+      - name: Run Frontend Tests
+        run: |
+          cd front-auth-nodejs
+          npm test -- --coverage --passWithNoTests
+      
+      # Build
+      - name: Build API
+        run: |
+          cd api-auth-nodejs
+          npm run build
+      
+      - name: Build Frontend
+        run: |
+          cd front-auth-nodejs
+          npm run build
+      
+      # Couverture de code
+      - name: Upload Test Coverage
+        uses: codecov/codecov-action@v3
+        with:
+          files: ./api-auth-nodejs/coverage/lcov.info,./front-auth-nodejs/coverage/lcov.info
+          flags: unittests
+          name: codecov-${{ github.event.pull_request.number }}
+      
+      # Sécurité - Scan des dépendances
+      - name: Security Scan Dependencies (npm audit)
+        run: |
+          echo "🔒 Scanning dependencies for vulnerabilities..."
+          cd api-auth-nodejs && npm audit --audit-level=high --json > audit-api.json || true
+          cd ../front-auth-nodejs && npm audit --audit-level=high --json > audit-frontend.json || true
+          
+          # Vérifier s'il y a des vulnérabilités critiques
+          if [ -f audit-api.json ] && [ $(jq '.metadata.vulnerabilities.critical // 0' audit-api.json) -gt 0 ]; then
+            echo "❌ Vulnérabilités CRITIQUES détectées dans l'API"
+            exit 1
+          fi
+          if [ -f audit-frontend.json ] && [ $(jq '.metadata.vulnerabilities.critical // 0' audit-frontend.json) -gt 0 ]; then
+            echo "❌ Vulnérabilités CRITIQUES détectées dans le Frontend"
+            exit 1
+          fi
+      
+      # Sécurité - Scan de code avec CodeQL
+      - name: Initialize CodeQL
+        uses: github/codeql-action/init@v2
+        with:
+          languages: javascript, typescript
+          queries: security-extended,security-and-quality
+      
+      - name: Autobuild
+        uses: github/codeql-action/autobuild@v2
+      
+      - name: Perform CodeQL Analysis
+        uses: github/codeql-action/analyze@v2
+        with:
+          category: "/language:javascript"
+      
+      # Sécurité - Scan des secrets dans le code
+      - name: Detect Secrets
+        uses: trufflesecurity/trufflehog@main
+        with:
+          path: ./
+          base: ${{ github.event.pull_request.base.sha }}
+          head: ${{ github.event.pull_request.head.sha }}
+      
+      # Qualité - Analyse de complexité cyclomatique
+      - name: Code Complexity Analysis
+        run: |
+          echo "📊 Analyse de complexité du code..."
+          # Installation de plato pour l'analyse de complexité
+          npm install -g plato || true
+          
+          if command -v plato &> /dev/null; then
+            plato -r -d ./reports/complexity -t "API Complexity" ./api-auth-nodejs/src || echo "Plato non disponible"
+            plato -r -d ./reports/complexity-frontend -t "Frontend Complexity" ./front-auth-nodejs/src || echo "Plato non disponible"
+          fi
+      
+      # Qualité - Vérification des conventions de commit
+      - name: Check Commit Convention
+        if: github.event_name == 'pull_request'
+        run: |
+          echo "📝 Vérification des conventions de commit..."
+          # Vérifier que le titre du PR suit les conventions
+          PR_TITLE="${{ github.event.pull_request.title }}"
+          if [[ ! $PR_TITLE =~ ^(feat|fix|docs|style|refactor|test|chore|perf|build|ci|revert)(\([a-z-]+\))?: ]]; then
+            echo "⚠️ Le titre du PR ne suit pas les conventions Conventional Commits"
+            echo "Format attendu: type(scope): description"
+            echo "Exemple: feat(auth): add login functionality"
+          else
+            echo "✅ Titre du PR conforme aux conventions"
+          fi
+
+  docker-build:
+    name: Build Docker Images
+    runs-on: ubuntu-latest
+    needs: validate
+    if: success()
+    
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+      
+      - name: Setup Docker Buildx
+        uses: docker/setup-buildx-action@v3
+      
+      - name: Build API Docker Image
+        uses: docker/build-push-action@v5
+        with:
+          context: ./api-auth-nodejs
+          tags: auth-api:pr-${{ github.event.pull_request.number }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+      
+      - name: Build Frontend Docker Image
+        uses: docker/build-push-action@v5
+        with:
+          context: ./front-auth-nodejs
+          tags: auth-frontend:pr-${{ github.event.pull_request.number }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+  notify:
+    name: Notify Status
+    runs-on: ubuntu-latest
+    needs: [validate, docker-build]
+    if: always()
+    
+    steps:
+      - name: Notify PR Status
+        uses: actions/github-script@v6
+        with:
+          script: |
+            const { data: pr } = await github.rest.pulls.get({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              pull_number: context.issue.number
+            });
+            
+            const status = context.job === 'success' ? '✅' : '❌';
+            const message = `${status} CI Pipeline completed for PR #${context.issue.number}`;
+            
+            await github.rest.issues.createComment({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              issue_number: context.issue.number,
+              body: message
+            });

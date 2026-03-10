@@ -1,0 +1,58 @@
+{
+  "name": "@auth-project/types",
+  "version": "1.0.0",
+  "description": "TypeScript types shared between frontend and backend for the Auth Project",
+  "main": "dist/index.js",
+  "types": "dist/index.d.ts",
+  "files": [
+    "dist",
+    "README.md"
+  ],
+  "scripts": {
+    "build": "tsc",
+    "build:watch": "tsc --watch",
+    "clean": "rm -rf dist",
+    "prepublishOnly": "npm run build",
+    "test": "echo \"No tests specified\" && exit 0",
+    "lint": "eslint src --ext .ts",
+    "format": "prettier --write src/**/*.ts"
+  },
+  "keywords": [
+    "typescript",
+    "types",
+    "auth",
+    "authentication",
+    "shared",
+    "api",
+    "contracts"
+  ],
+  "author": "Auth Project Team <team@auth-project.example.com>",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/auth-project/auth-nodejs.git",
+    "directory": "packages/types"
+  },
+  "bugs": {
+    "url": "https://github.com/auth-project/auth-nodejs/issues"
+  },
+  "homepage": "https://github.com/auth-project/auth-nodejs#readme",
+  "devDependencies": {
+    "typescript": "^5.0.0",
+    "@typescript-eslint/eslint-plugin": "^6.0.0",
+    "@typescript-eslint/parser": "^6.0.0",
+    "eslint": "^8.0.0",
+    "prettier": "^3.0.0"
+  },
+  "peerDependencies": {
+    "typescript": ">=5.0.0"
+  },
+  "engines": {
+    "node": ">=18.0.0",
+    "npm": ">=9.0.0"
+  },
+  "publishConfig": {
+    "access": "public",
+    "registry": "https://registry.npmjs.org/"
+  }
+}

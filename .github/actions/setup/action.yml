@@ -1,0 +1,69 @@
+name: 'Setup Environment'
+description: 'Setup Node.js, cache, and dependencies for the project'
+
+inputs:
+  node-version:
+    description: 'Node.js version to use'
+    required: false
+    default: '20'
+
+runs:
+  using: 'composite'
+  steps:
+    - name: Setup Node.js
+      uses: actions/setup-node@v4
+      with:
+        node-version: ${{ inputs.node-version }}
+        cache: 'npm'
+        cache-dependency-path: '**/package-lock.json'
+    
+    - name: Cache dependencies
+      uses: actions/cache@v3
+      id: npm-cache
+      with:
+        path: |
+          **/node_modules
+          ~/.npm
+          ~/.cache
+        key: ${{ runner.os }}-node-${{ hashFiles('**/package-lock.json') }}
+        restore-keys: |
+          ${{ runner.os }}-node-
+    
+    - name: Install API dependencies
+      if: steps.npm-cache.outputs.cache-hit != 'true'
+      shell: bash
+      run: |
+        echo "Installing API dependencies..."
+        cd api-auth-nodejs
+        npm ci --audit=false
+    
+    - name: Install Frontend dependencies
+      if: steps.npm-cache.outputs.cache-hit != 'true'
+      shell: bash
+      run: |
+        echo "Installing Frontend dependencies..."
+        cd front-auth-nodejs
+        npm ci --audit=false
+    
+    - name: Install Shared Types dependencies
+      if: steps.npm-cache.outputs.cache-hit != 'true'
+      shell: bash
+      run: |
+        echo "Installing Shared Types dependencies..."
+        cd packages/types
+        npm ci --audit=false
+    
+    - name: Verify installations
+      shell: bash
+      run: |
+        echo "Node.js version:"
+        node --version
+        
+        echo "npm version:"
+        npm --version
+        
+        echo "API dependencies:"
+        cd api-auth-nodejs && npm list --depth=0
+        
+        echo "Frontend dependencies:"
+        cd ../front-auth-nodejs && npm list --depth=0

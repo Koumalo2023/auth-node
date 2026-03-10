@@ -1,0 +1,993 @@
+openapi: 3.1.0
+info:
+  title: API d'Authentification - Projet Auth Node.js
+  description: |
+    API REST sécurisée pour l'authentification et la gestion des utilisateurs.
+    Cette API implémente les standards JWT, OAuth2 et les meilleures pratiques de sécurité.
+    
+    ## Fonctionnalités principales
+    - Authentification avec JWT et refresh tokens
+    - Gestion des utilisateurs et des profils
+    - Réinitialisation de mot de passe sécurisée
+    - Vérification d'email
+    - Gestion des sessions multi-appareils
+    - Monitoring et health checks
+    
+    ## Sécurité
+    - Tokens JWT avec expiration courte (15 minutes)
+    - Refresh tokens stockés sécuritairement
+    - Rate limiting par IP et par utilisateur
+    - Validation stricte des entrées avec JSON Schema
+    - Protection contre les attaques CSRF et XSS
+    
+  version: 1.0.0
+  contact:
+    name: Équipe Backend - Projet Auth
+    email: backend@auth-project.example.com
+  license:
+    name: MIT
+    url: https://opensource.org/licenses/MIT
+
+servers:
+  - url: http://localhost:3000/api/v1
+    description: Serveur de développement local
+  - url: https://api.auth-project.example.com/api/v1
+    description: Serveur de production
+
+tags:
+  - name: Authentication
+    description: Endpoints d'authentification (login, register, tokens)
+  - name: Users
+    description: Gestion des utilisateurs et des profils
+  - name: Security
+    description: Fonctionnalités de sécurité avancée
+  - name: Health
+    description: Monitoring et vérification de santé
+
+paths:
+  # ==================== AUTHENTICATION ENDPOINTS ====================
+  /auth/login:
+    post:
+      tags:
+        - Authentication
+      summary: Connexion utilisateur
+      description: |
+        Authentifie un utilisateur avec son email et mot de passe.
+        Retourne un token JWT d'accès et un refresh token.
+        
+        **Sécurité** : 
+        - Rate limiting : 5 tentatives par 15 minutes par IP
+        - Validation des credentials avec bcrypt
+        - Journalisation des tentatives échouées
+      operationId: loginUser
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/LoginRequest'
+      responses:
+        '200':
+          description: Connexion réussie
+          headers:
+            Set-Cookie:
+              schema:
+                type: string
+                example: refreshToken=abc123; HttpOnly; Secure; SameSite=Strict; Path=/api/v1/auth/refresh
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AuthResponse'
+        '400':
+          description: Données de requête invalides
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '401':
+          description: Identifiants incorrects
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '429':
+          description: Trop de tentatives de connexion
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+      security: []
+
+  /auth/register:
+    post:
+      tags:
+        - Authentication
+      summary: Inscription utilisateur
+      description: |
+        Crée un nouveau compte utilisateur.
+        
+        **Validation** :
+        - Email doit être unique et valide
+        - Mot de passe : minimum 12 caractères, mélange requis
+        - Tous les champs requis sont validés avec JSON Schema
+      operationId: registerUser
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/RegisterRequest'
+      responses:
+        '201':
+          description: Utilisateur créé avec succès
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AuthResponse'
+        '400':
+          description: Données invalides ou email déjà utilisé
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '422':
+          description: Validation des données échouée
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ValidationError'
+      security: []
+
+  /auth/refresh:
+    post:
+      tags:
+        - Authentication
+      summary: Rafraîchir le token d'accès
+      description: |
+        Génère un nouveau token d'accès à partir d'un refresh token valide.
+        Le refresh token doit être fourni dans les cookies (HttpOnly, Secure).
+        
+        **Sécurité** :
+        - Refresh tokens stockés dans Redis avec expiration
+        - Rotation des refresh tokens à chaque utilisation
+        - Révocation en cas de détection d'anomalie
+      operationId: refreshToken
+      responses:
+        '200':
+          description: Nouveau token généré avec succès
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AuthResponse'
+        '401':
+          description: Refresh token invalide, expiré ou révoqué
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '403':
+          description: Refresh token bloqué pour raisons de sécurité
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+      security: []
+
+  /auth/logout:
+    post:
+      tags:
+        - Authentication
+      summary: Déconnexion utilisateur
+      description: |
+        Déconnecte l'utilisateur en révoquant les tokens actuels.
+        Nettoie la session côté serveur et invalide le refresh token.
+      operationId: logoutUser
+      responses:
+        '204':
+          description: Déconnexion réussie, aucun contenu
+        '401':
+          description: Non authentifié
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+      security:
+        - bearerAuth: []
+
+  # ==================== PASSWORD RESET ENDPOINTS ====================
+  /auth/reset-password/request:
+    post:
+      tags:
+        - Security
+      summary: Demander une réinitialisation de mot de passe
+      description: |
+        Envoie un email avec un lien de réinitialisation de mot de passe.
+        Le token de réinitialisation est valide pendant 1 heure.
+        
+        **Sécurité** :
+        - Rate limiting : 3 demandes par heure par email
+        - Tokens à usage unique avec expiration courte
+        - Journalisation pour détection d'abus
+      operationId: requestPasswordReset
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/PasswordResetRequest'
+      responses:
+        '202':
+          description: Demande acceptée (email envoyé si l'email existe)
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  message:
+                    type: string
+                    example: "Si un compte existe avec cet email, un lien de réinitialisation a été envoyé"
+        '400':
+          description: Email invalide
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '429':
+          description: Trop de demandes
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+      security: []
+
+  /auth/reset-password/confirm:
+    post:
+      tags:
+        - Security
+      summary: Confirmer la réinitialisation de mot de passe
+      description: |
+        Réinitialise le mot de passe avec un token valide.
+        Invalide toutes les sessions existantes de l'utilisateur.
+      operationId: confirmPasswordReset
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/PasswordResetConfirm'
+      responses:
+        '200':
+          description: Mot de passe réinitialisé avec succès
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  message:
+                    type: string
+                    example: "Mot de passe réinitialisé avec succès"
+        '400':
+          description: Token invalide ou expiré
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '422':
+          description: Validation du mot de passe échouée
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ValidationError'
+      security: []
+
+  # ==================== EMAIL VERIFICATION ====================
+  /auth/verify-email:
+    post:
+      tags:
+        - Security
+      summary: Vérifier l'adresse email
+      description: |
+        Vérifie l'adresse email d'un utilisateur avec un token de vérification.
+        Généralement appelé via un lien dans l'email de confirmation.
+      operationId: verifyEmail
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/EmailVerificationRequest'
+      responses:
+        '200':
+          description: Email vérifié avec succès
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  message:
+                    type: string
+                    example: "Email vérifié avec succès"
+                  verified:
+                    type: boolean
+                    example: true
+        '400':
+          description: Token invalide ou expiré
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+      security: []
+
+  # ==================== USER MANAGEMENT ENDPOINTS ====================
+  /users/me:
+    get:
+      tags:
+        - Users
+      summary: Récupérer le profil de l'utilisateur connecté
+      description: |
+        Retourne les informations du profil de l'utilisateur authentifié.
+        Les données sensibles (mot de passe hash, tokens) sont exclues.
+      operationId: getCurrentUser
+      responses:
+        '200':
+          description: Profil utilisateur récupéré
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/UserProfile'
+        '401':
+          description: Non authentifié
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+      security:
+        - bearerAuth: []
+
+    put:
+      tags:
+        - Users
+      summary: Mettre à jour le profil utilisateur
+      description: |
+        Met à jour les informations du profil utilisateur.
+        Le changement de mot de passe nécessite une validation supplémentaire.
+        
+        **Validation** :
+        - Email doit rester unique si modifié
+        - Ancien mot de passe requis pour changer le mot de passe
+        - Audit des modifications
+      operationId: updateCurrentUser
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/UserUpdate'
+      responses:
+        '200':
+          description: Profil mis à jour avec succès
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/UserProfile'
+        '400':
+          description: Données invalides
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '401':
+          description: Non authentifié
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '409':
+          description: Email déjà utilisé
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+      security:
+        - bearerAuth: []
+
+  /users/me/sessions:
+    get:
+      tags:
+        - Users
+      summary: Lister les sessions actives
+      description: |
+        Retourne la liste des sessions actives de l'utilisateur.
+        Inclut les informations sur l'appareil, l'IP et la date de dernière activité.
+      operationId: getUserSessions
+      responses:
+        '200':
+          description: Liste des sessions
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/UserSession'
+        '401':
+          description: Non authentifié
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+      security:
+        - bearerAuth: []
+
+  /users/me/sessions/{sessionId}:
+    delete:
+      tags:
+        - Users
+      summary: Révoquer une session spécifique
+      description: |
+        Révoque une session spécifique de l'utilisateur.
+        Utile pour se déconnecter d'un appareil perdu ou volé.
+      operationId: revokeUserSession
+      parameters:
+        - name: sessionId
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+          description: ID de la session à révoquer
+      responses:
+        '204':
+          description: Session révoquée avec succès
+        '401':
+          description: Non authentifié
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '404':
+          description: Session non trouvée
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+      security:
+        - bearerAuth: []
+
+  # ==================== HEALTH CHECK ENDPOINTS ====================
+  /health:
+    get:
+      tags:
+        - Health
+      summary: Vérifier la santé de l'application
+      description: |
+        Endpoint de health check simple.
+        Retourne le statut de l'application et la version.
+      operationId: healthCheck
+      responses:
+        '200':
+          description: Application en bonne santé
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HealthStatus'
+      security: []
+
+  /health/db:
+    get:
+      tags:
+        - Health
+      summary: Vérifier la santé des bases de données
+      description: |
+        Vérifie la connectivité à PostgreSQL, MongoDB et Redis.
+        Retourne le statut détaillé de chaque base de données.
+      operationId: healthCheckDb
+      responses:
+        '200':
+          description: Bases de données accessibles
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DatabaseHealth'
+        '503':
+          description: Une ou plusieurs bases de données sont indisponibles
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DatabaseHealth'
+      security: []
+
+  /health/cache:
+    get:
+      tags:
+        - Health
+      summary: Vérifier la santé du cache Redis
+      description: |
+        Teste la connectivité et les performances basiques de Redis.
+      operationId: healthCheckCache
+      responses:
+        '200':
+          description: Cache fonctionnel
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CacheHealth'
+        '503':
+          description: Cache indisponible
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CacheHealth'
+      security: []
+
+  /metrics:
+    get:
+      tags:
+        - Health
+      summary: Récupérer les métriques Prometheus
+      description: |
+        Retourne les métriques au format Prometheus pour le monitoring.
+        Nécessite une authentification en environnement de production.
+      operationId: getMetrics
+      responses:
+        '200':
+          description: Métriques au format Prometheus
+          content:
+            text/plain:
+              schema:
+                type: string
+                example: |
+                  # HELP http_requests_total Total number of HTTP requests
+                  # TYPE http_requests_total counter
+                  http_requests_total{method="POST",path="/auth/login"} 42
+        '401':
+          description: Non authentifié (en production)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+      security:
+        - bearerAuth: []
+
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+      description: |
+        Token JWT d'accès obtenu via `/auth/login` ou `/auth/refresh`.
+        Format : `Bearer <token>`
+        
+        **Expiration** : 15 minutes
+        **Renouvellement** : Via `/auth/refresh` avec un refresh token valide
+
+  schemas:
+    # ==================== AUTHENTICATION SCHEMAS ====================
+    LoginRequest:
+      type: object
+      required:
+        - email
+        - password
+      properties:
+        email:
+          type: string
+          format: email
+          example: user@example.com
+          description: Adresse email de l'utilisateur
+        password:
+          type: string
+          format: password
+          minLength: 12
+          example: "SecurePassword123!"
+          description: Mot de passe de l'utilisateur (minimum 12 caractères)
+        rememberMe:
+          type: boolean
+          default: false
+          description: Si true, génère un refresh token avec expiration longue (30 jours)
+
+    RegisterRequest:
+      type: object
+      required:
+        - email
+        - password
+        - firstName
+        - lastName
+      properties:
+        email:
+          type: string
+          format: email
+          example: user@example.com
+          description: Adresse email unique
+        password:
+          type: string
+          format: password
+          minLength: 12
+          pattern: "^(?=.*[a-z])(?=.*[A-Z])(?=.*\\d)(?=.*[@$!%*?&])[A-Za-z\\d@$!%*?&]{12,}$"
+          example: "SecurePassword123!"
+          description: |
+            Mot de passe doit contenir au moins :
+            - 12 caractères minimum
+            - 1 lettre minuscule
+            - 1 lettre majuscule
+            - 1 chiffre
+            - 1 caractère spécial (@$!%*?&)
+        firstName:
+          type: string
+          minLength: 2
+          maxLength: 50
+          example: "Jean"
+          description: Prénom de l'utilisateur
+        lastName:
+          type: string
+          minLength: 2
+          maxLength: 50
+          example: "Dupont"
+          description: Nom de famille de l'utilisateur
+
+    AuthResponse:
+      type: object
+      required:
+        - accessToken
+        - expiresIn
+        - tokenType
+      properties:
+        accessToken:
+          type: string
+          example: "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9..."
+          description: Token JWT d'accès pour l'authentification
+        expiresIn:
+          type: integer
+          example: 900
+          description: Durée de validité du token en secondes (15 minutes)
+        tokenType:
+          type: string
+          enum: [Bearer]
+          example: "Bearer"
+          description: Type de token
+        refreshToken:
+          type: string
+          example: "abc123def456"
+          description: |
+            Refresh token pour obtenir un nouveau token d'accès.
+            Stocké dans un cookie HttpOnly côté client.
+        user:
+          $ref: '#/components/schemas/UserProfile'
+
+    PasswordResetRequest:
+      type: object
+      required:
+        - email
+      properties:
+        email:
+          type: string
+          format: email
+          example: user@example.com
+          description: Adresse email associée au compte
+
+    PasswordResetConfirm:
+      type: object
+      required:
+        - token
+        - newPassword
+      properties:
+        token:
+          type: string
+          example: "abc123def456"
+          description: Token de réinitialisation reçu par email
+        newPassword:
+          type: string
+          format: password
+          minLength: 12
+          pattern: "^(?=.*[a-z])(?=.*[A-Z])(?=.*\\d)(?=.*[@$!%*?&])[A-Za-z\\d@$!%*?&]{12,}$"
+          example: "NewSecurePassword123!"
+          description: Nouveau mot de passe conforme à la politique de sécurité
+
+    EmailVerificationRequest:
+      type: object
+      required:
+        - token
+      properties:
+        token:
+          type: string
+          example: "xyz789uvw012"
+          description: Token de vérification reçu par email
+
+    # ==================== USER SCHEMAS ====================
+    UserProfile:
+      type: object
+      required:
+        - id
+        - email
+        - firstName
+        - lastName
+        - isEmailVerified
+        - createdAt
+      properties:
+        id:
+          type: string
+          format: uuid
+          example: "123e4567-e89b-12d3-a456-426614174000"
+          description: Identifiant unique de l'utilisateur
+        email:
+          type: string
+          format: email
+          example: "user@example.com"
+          description: Adresse email de l'utilisateur
+        firstName:
+          type: string
+          example: "Jean"
+          description: Prénom de l'utilisateur
+        lastName:
+          type: string
+          example: "Dupont"
+          description: Nom de famille de l'utilisateur
+        isEmailVerified:
+          type: boolean
+          example: false
+          description: Indique si l'email a été vérifié
+        avatarUrl:
+          type: string
+          format: uri
+          example: "https://example.com/avatars/123.jpg"
+          description: URL de l'avatar de l'utilisateur (optionnel)
+        lastLoginAt:
+          type: string
+          format: date-time
+          example: "2026-03-06T10:30:00Z"
+          description: Date et heure de la dernière connexion
+        createdAt:
+          type: string
+          format: date-time
+          example: "2026-03-01T08:00:00Z"
+          description: Date de création du compte
+        updatedAt:
+          type: string
+          format: date-time
+          example: "2026-03-05T15:45:00Z"
+          description: Date de dernière mise à jour du profil
+
+    UserUpdate:
+      type: object
+      properties:
+        firstName:
+          type: string
+          minLength: 2
+          maxLength: 50
+          example: "Jean-Pierre"
+          description: Nouveau prénom
+        lastName:
+          type: string
+          minLength: 2
+          maxLength: 50
+          example: "Martin"
+          description: Nouveau nom de famille
+        currentPassword:
+          type: string
+          format: password
+          description: |
+            Mot de passe actuel requis pour changer le mot de passe
+            ou l'adresse email
+        newPassword:
+          type: string
+          format: password
+          minLength: 12
+          pattern: "^(?=.*[a-z])(?=.*[A-Z])(?=.*\\d)(?=.*[@$!%*?&])[A-Za-z\\d@$!%*?&]{12,}$"
+          description: Nouveau mot de passe (si changement)
+        email:
+          type: string
+          format: email
+          description: Nouvelle adresse email (si changement)
+
+    UserSession:
+      type: object
+      required:
+        - id
+        - userAgent
+        - ipAddress
+        - lastActivityAt
+        - createdAt
+      properties:
+        id:
+          type: string
+          format: uuid
+          example: "456e7890-f12a-34b5-c678-901234567890"
+          description: Identifiant unique de la session
+        userAgent:
+          type: string
+          example: "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"
+          description: User-Agent du navigateur/appareil
+        ipAddress:
+          type: string
+          format: ipv4
+          example: "192.168.1.100"
+          description: Adresse IP de la connexion
+        location:
+          type: string
+          example: "Paris, France"
+          description: Localisation estimée (optionnel)
+        lastActivityAt:
+          type: string
+          format: date-time
+          example: "2026-03-06T10:30:00Z"
+          description: Dernière activité sur cette session
+        createdAt:
+          type: string
+          format: date-time
+          example: "2026-03-01T08:00:00Z"
+          description: Date de création de la session
+        isCurrent:
+          type: boolean
+          example: true
+          description: Indique si c'est la session actuelle
+
+    # ==================== HEALTH SCHEMAS ====================
+    HealthStatus:
+      type: object
+      required:
+        - status
+        - timestamp
+        - version
+      properties:
+        status:
+          type: string
+          enum: [healthy, degraded, unhealthy]
+          example: "healthy"
+          description: Statut global de l'application
+        timestamp:
+          type: string
+          format: date-time
+          example: "2026-03-06T19:30:00Z"
+          description: Horodatage de la vérification
+        version:
+          type: string
+          example: "1.0.0"
+          description: Version de l'application
+        uptime:
+          type: number
+          format: float
+          example: 86400.5
+          description: Temps de fonctionnement en secondes
+
+    DatabaseHealth:
+      type: object
+      required:
+        - status
+        - databases
+      properties:
+        status:
+          type: string
+          enum: [healthy, degraded, unhealthy]
+          example: "healthy"
+          description: Statut global des bases de données
+        databases:
+          type: array
+          items:
+            type: object
+            required:
+              - name
+              - status
+              - responseTime
+            properties:
+              name:
+                type: string
+                enum: [postgresql, mongodb]
+                example: "postgresql"
+                description: Nom de la base de données
+              status:
+                type: string
+                enum: [connected, disconnected, slow]
+                example: "connected"
+                description: Statut de connexion
+              responseTime:
+                type: number
+                format: float
+                example: 12.5
+                description: Temps de réponse en millisecondes
+              error:
+                type: string
+                example: "Connection timeout"
+                description: Message d'erreur si applicable
+
+    CacheHealth:
+      type: object
+      required:
+        - status
+        - responseTime
+      properties:
+        status:
+          type: string
+          enum: [healthy, degraded, unhealthy]
+          example: "healthy"
+          description: Statut du cache Redis
+        responseTime:
+          type: number
+          format: float
+          example: 2.5
+          description: Temps de réponse PING en millisecondes
+        memoryUsed:
+          type: integer
+          example: 10485760
+          description: Mémoire utilisée en octets
+        connectedClients:
+          type: integer
+          example: 5
+          description: Nombre de clients connectés
+        error:
+          type: string
+          description: Message d'erreur si applicable
+
+    # ==================== ERROR SCHEMAS ====================
+    Error:
+      type: object
+      required:
+        - error
+        - message
+        - statusCode
+      properties:
+        error:
+          type: string
+          example: "Unauthorized"
+          description: Type d'erreur
+        message:
+          type: string
+          example: "Identifiants incorrects"
+          description: Message d'erreur lisible
+        statusCode:
+          type: integer
+          example: 401
+          description: Code HTTP de l'erreur
+        timestamp:
+          type: string
+          format: date-time
+          example: "2026-03-06T19:30:00Z"
+          description: Horodatage de l'erreur
+        path:
+          type: string
+          example: "/api/v1/auth/login"
+          description: Chemin de la requête
+        requestId:
+          type: string
+          example: "req_123456789"
+          description: Identifiant unique de la requête pour le debugging
+
+    ValidationError:
+      type: object
+      required:
+        - error
+        - message
+        - statusCode
+        - details
+      properties:
+        error:
+          type: string
+          example: "Validation Error"
+        message:
+          type: string
+          example: "Validation des données échouée"
+        statusCode:
+          type: integer
+          example: 422
+        timestamp:
+          type: string
+          format: date-time
+        path:
+          type: string
+        requestId:
+          type: string
+        details:
+          type: array
+          items:
+            type: object
+            required:
+              - field
+              - message
+            properties:
+              field:
+                type: string
+                example: "password"
+              message:
+                type: string
+                example: "Le mot de passe doit contenir au moins 12 caractères"
+              code:
+                type: string
+                example: "too_small"

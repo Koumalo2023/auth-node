@@ -1,0 +1,200 @@
+name: CD to Staging
+
+on:
+  push:
+    branches: [develop]
+  workflow_dispatch:  # Permet un déclenchement manuel
+
+env:
+  REGISTRY: ghcr.io
+  IMAGE_NAME_API: ${{ github.repository }}/auth-api
+  IMAGE_NAME_FRONTEND: ${{ github.repository }}/auth-frontend
+  ENVIRONMENT: staging
+
+jobs:
+  build-and-push:
+    name: Build and Push Docker Images
+    runs-on: ubuntu-latest
+    environment: staging
+    permissions:
+      contents: read
+      packages: write
+    
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      
+      - name: Setup Environment
+        uses: ./.github/actions/setup
+      
+      - name: Run Tests
+        run: |
+          cd api-auth-nodejs && npm test
+          cd ../front-auth-nodejs && npm test
+      
+      - name: Log in to Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      
+      - name: Extract metadata for API
+        id: meta-api
+        uses: docker/metadata-action@v5
+        with:
+          images: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME_API }}
+          tags: |
+            type=sha,prefix=staging-
+            type=ref,event=branch
+            type=raw,value=latest,enable={{is_default_branch}}
+      
+      - name: Extract metadata for Frontend
+        id: meta-frontend
+        uses: docker/metadata-action@v5
+        with:
+          images: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME_FRONTEND }}
+          tags: |
+            type=sha,prefix=staging-
+            type=ref,event=branch
+            type=raw,value=latest,enable={{is_default_branch}}
+      
+      - name: Build and push API image
+        uses: docker/build-push-action@v5
+        with:
+          context: ./api-auth-nodejs
+          push: true
+          tags: ${{ steps.meta-api.outputs.tags }}
+          labels: ${{ steps.meta-api.outputs.labels }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+      
+      - name: Build and push Frontend image
+        uses: docker/build-push-action@v5
+        with:
+          context: ./front-auth-nodejs
+          push: true
+          tags: ${{ steps.meta-frontend.outputs.tags }}
+          labels: ${{ steps.meta-frontend.outputs.labels }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+      
+      - name: Output image tags
+        run: |
+          echo "API Image: ${{ steps.meta-api.outputs.tags }}"
+          echo "Frontend Image: ${{ steps.meta-frontend.outputs.tags }}"
+          echo "IMAGE_TAG_API=${{ steps.meta-api.outputs.tags }}" >> $GITHUB_ENV
+          echo "IMAGE_TAG_FRONTEND=${{ steps.meta-frontend.outputs.tags }}" >> $GITHUB_ENV
+
+  deploy-staging:
+    name: Deploy to Staging Environment
+    runs-on: ubuntu-latest
+    needs: build-and-push
+    environment: staging
+    permissions:
+      contents: read
+    
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+      
+      - name: Setup SSH
+        uses: webfactory/ssh-agent@v0.9.0
+        with:
+          ssh-private-key: ${{ secrets.STAGING_SSH_PRIVATE_KEY }}
+      
+      - name: Deploy to Proxmox Staging
+        run: |
+          chmod +x ./scripts/cd/deploy-staging.sh
+          ./scripts/cd/deploy-staging.sh \
+            --api-image "${{ env.IMAGE_TAG_API }}" \
+            --frontend-image "${{ env.IMAGE_TAG_FRONTEND }}" \
+            --environment staging
+      
+      - name: Wait for services to be ready
+        run: |
+          echo "Waiting for services to start..."
+          sleep 30
+      
+      - name: Health Check
+        run: |
+          STAGING_URL="https://staging.authnodejs.duckdns.org"
+          
+          echo "Checking API health..."
+          curl --retry 5 --retry-delay 10 --retry-max-time 60 \
+            -f "$STAGING_URL/api/health" || exit 1
+          
+          echo "Checking Frontend..."
+          curl --retry 3 --retry-delay 5 \
+            -f "$STAGING_URL" || exit 1
+          
+          echo "✅ All services healthy on staging"
+      
+      - name: Run E2E Tests
+        run: |
+          echo "Running E2E tests against staging..."
+          # Placeholder for E2E tests
+          echo "E2E tests would run here"
+      
+      - name: Update deployment status
+        uses: bobheadxi/deployments@v1
+        with:
+          step: finish
+          env: staging
+          token: ${{ github.token }}
+          description: "Deployed to staging from ${{ github.sha }}"
+
+  notify:
+    name: Notify Deployment Status
+    runs-on: ubuntu-latest
+    needs: deploy-staging
+    if: always()
+    
+    steps:
+      - name: Send Slack notification
+        uses: 8398a7/action-slack@v3
+        env:
+          SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_URL }}
+        with:
+          channel: '#deployments'
+          username: 'Staging Deploy Bot'
+          icon_emoji: ':rocket:'
+          status: ${{ job.status }}
+          fields: |
+            commit,repo,eventName,ref,workflow
+          author_name: false
+      
+      - name: Create deployment comment
+        if: success()
+        uses: actions/github-script@v6
+        with:
+          script: |
+            const deploymentUrl = "https://staging.authnodejs.duckdns.org";
+            const commitUrl = `https://github.com/${{ github.repository }}/commit/${{ github.sha }}`;
+            
+            const message = `
+            ## 🚀 Staging Deployment Successful
+            
+            **Commit:** [${{ github.sha }}](${commitUrl})
+            **Deployed to:** [staging.authnodejs.duckdns.org](${deploymentUrl})
+            **Timestamp:** ${new Date().toISOString()}
+            
+            ### Services Deployed:
+            - **API:** ${{ env.IMAGE_TAG_API }}
+            - **Frontend:** ${{ env.IMAGE_TAG_FRONTEND }}
+            
+            ### Next Steps:
+            1. Verify functionality on staging
+            2. Run manual tests if needed
+            3. Approve for production deployment
+            `;
+            
+            // Create a comment on the commit
+            await github.rest.repos.createCommitComment({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              commit_sha: context.sha,
+              body: message
+            });

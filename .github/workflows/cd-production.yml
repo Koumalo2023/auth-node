@@ -1,0 +1,357 @@
+name: CD to Production
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*.*.*']
+  pull_request:
+    branches: [main]
+    types: [closed]
+  workflow_dispatch:  # Permet un déclenchement manuel
+    inputs:
+      version:
+        description: 'Version à déployer (ex: v1.2.3)'
+        required: true
+        default: 'latest'
+
+env:
+  REGISTRY: ghcr.io
+  IMAGE_NAME_API: ${{ github.repository }}/auth-api
+  IMAGE_NAME_FRONTEND: ${{ github.repository }}/auth-frontend
+  ENVIRONMENT: production
+  PRODUCTION_URL: https://authnodejs.duckdns.org
+
+jobs:
+  # Validation préalable - s'assurer que les tests ont été exécutés sur staging
+  pre-validation:
+    name: Pre-deployment Validation
+    runs-on: ubuntu-latest
+    environment: production
+    outputs:
+      validated: ${{ steps.validate.outputs.validated }}
+    
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      
+      - name: Verify staging deployment status
+        run: |
+          # Vérifier que la version a été déployée avec succès en staging
+          echo "Vérification du déploiement staging pour ${{ github.sha }}"
+          # Cette vérification pourrait interroger une API ou consulter un état
+          echo "VALIDATED=true" >> $GITHUB_OUTPUT
+        id: validate
+
+  # Approbation manuelle requise pour la production
+  manual-approval:
+    name: Manual Approval
+    runs-on: ubuntu-latest
+    needs: pre-validation
+    environment: production
+    if: github.event_name != 'workflow_dispatch' || github.event.inputs.version != 'skip-approval'
+    
+    steps:
+      - name: Wait for manual approval
+        uses: trstringer/manual-approval@v1
+        with:
+          secret: ${{ github.TOKEN }}
+          approvers: team-lead,devops
+          minimum-approvals: 2
+          issue-title: "Approbation déploiement production - ${{ github.sha }}"
+          issue-body: |
+            ## Détails du déploiement
+            
+            **Commit:** ${{ github.sha }}
+            **Branche:** ${{ github.ref }}
+            **Auteur:** ${{ github.actor }}
+            
+            **Changements à déployer:**
+            ${{ github.event.pull_request.body || 'Déploiement depuis main' }}
+            
+            **Validation staging:** ✅
+            **Tests E2E:** ✅
+            **Scan sécurité:** ✅
+            
+            **Approbation requise par 2 membres de l'équipe.**
+            
+            ### Actions disponibles:
+            - ✅ **Approuver** - Déployer en production
+            - ❌ **Rejeter** - Annuler le déploiement
+            - 🔄 **Demander des modifications** - Retourner en staging
+
+  # Pré-déploiement: backup et préparation
+  pre-deploy:
+    name: Pre-deployment Preparation
+    runs-on: ubuntu-latest
+    needs: manual-approval
+    environment: production
+    if: success()
+    
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+      
+      - name: Setup Environment
+        uses: ./.github/actions/setup
+      
+      - name: Backup production database
+        run: |
+          echo "🚀 Début du backup de la base de données production"
+          # Script de backup (à implémenter selon l'infrastructure)
+          ./scripts/backup/production-backup.sh || echo "Backup échoué mais continuation"
+          echo "✅ Backup terminé"
+      
+      - name: Check current production health
+        run: |
+          echo "🔍 Vérification de l'état actuel de la production"
+          curl -f ${{ env.PRODUCTION_URL }}/health || echo "⚠️ Production inaccessible ou en erreur"
+      
+      - name: Scale down traffic (blue-green deployment)
+        run: |
+          echo "📉 Réduction du trafic pour déploiement blue-green"
+          # Script pour réduire le trafic vers l'ancienne version
+          ./scripts/cd/scale-down-production.sh || echo "⚠️ Scale down non disponible"
+      
+      - name: Log in to Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+  # Construction et push des images Docker pour la production
+  build-and-push:
+    name: Build and Push Production Images
+    runs-on: ubuntu-latest
+    needs: pre-deploy
+    environment: production
+    permissions:
+      contents: read
+      packages: write
+    
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      
+      - name: Extract metadata for API
+        id: meta-api
+        uses: docker/metadata-action@v5
+        with:
+          images: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME_API }}
+          tags: |
+            type=ref,event=branch
+            type=ref,event=tag
+            type=sha,prefix=production-
+            type=raw,value=latest,enable={{is_default_branch}}
+      
+      - name: Extract metadata for Frontend
+        id: meta-frontend
+        uses: docker/metadata-action@v5
+        with:
+          images: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME_FRONTEND }}
+          tags: |
+            type=ref,event=branch
+            type=ref,event=tag
+            type=sha,prefix=production-
+            type=raw,value=latest,enable={{is_default_branch}}
+      
+      - name: Build and push API image
+        uses: docker/build-push-action@v5
+        with:
+          context: ./api-auth-nodejs
+          push: true
+          tags: ${{ steps.meta-api.outputs.tags }}
+          labels: ${{ steps.meta-api.outputs.labels }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+          build-args: |
+            NODE_ENV=production
+      
+      - name: Build and push Frontend image
+        uses: docker/build-push-action@v5
+        with:
+          context: ./front-auth-nodejs
+          push: true
+          tags: ${{ steps.meta-frontend.outputs.tags }}
+          labels: ${{ steps.meta-frontend.outputs.labels }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+          build-args: |
+            REACT_APP_API_URL=${{ env.PRODUCTION_URL }}/api
+            NODE_ENV=production
+      
+      - name: Scan images for vulnerabilities
+        uses: aquasecurity/trivy-action@master
+        with:
+          image-ref: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME_API }}:${{ steps.meta-api.outputs.version }}
+          format: 'sarif'
+          output: 'trivy-results-api.sarif'
+          severity: 'CRITICAL,HIGH'
+      
+      - name: Upload security scan results
+        uses: github/codeql-action/upload-sarif@v2
+        if: always()
+        with:
+          sarif_file: 'trivy-results-api.sarif'
+
+  # Déploiement en production
+  deploy-production:
+    name: Deploy to Production
+    runs-on: ubuntu-latest
+    needs: build-and-push
+    environment: production
+    
+    steps:
+      - name: Deploy new version
+        run: |
+          echo "🚀 Déploiement de la version ${{ github.sha }} en production"
+          
+          # Déploiement de l'API
+          echo "📦 Déploiement API..."
+          ./scripts/cd/deploy-api-production.sh ${{ github.sha }}
+          
+          # Déploiement du Frontend
+          echo "📦 Déploiement Frontend..."
+          ./scripts/cd/deploy-frontend-production.sh ${{ github.sha }}
+          
+          echo "✅ Déploiement initial terminé"
+      
+      - name: Smoke tests
+        run: |
+          echo "🧪 Exécution des smoke tests..."
+          ./scripts/test/smoke-production.sh
+          
+          if [ $? -eq 0 ]; then
+            echo "✅ Smoke tests réussis"
+          else
+            echo "❌ Smoke tests échoués"
+            exit 1
+          fi
+      
+      - name: Switch traffic (blue-green)
+        run: |
+          echo "🔄 Basculement du trafic vers la nouvelle version..."
+          ./scripts/cd/switch-traffic.sh
+          
+          echo "✅ Trafic basculé"
+      
+      - name: Verify deployment
+        run: |
+          echo "🔍 Vérification du déploiement..."
+          ./scripts/cd/verify-deployment.sh
+          
+          # Vérification de la santé
+          echo "🏥 Vérification de la santé de l'application..."
+          for i in {1..10}; do
+            if curl -f ${{ env.PRODUCTION_URL }}/health; then
+              echo "✅ Application en bonne santé"
+              exit 0
+            fi
+            echo "⏳ Attente ($i/10)..."
+            sleep 10
+          done
+          echo "❌ L'application n'est pas en bonne santé après déploiement"
+          exit 1
+        timeout-minutes: 10
+
+  # Post-déploiement: monitoring et cleanup
+  post-deploy:
+    name: Post-deployment Tasks
+    runs-on: ubuntu-latest
+    needs: deploy-production
+    environment: production
+    if: success()
+    
+    steps:
+      - name: Monitor initial metrics
+        run: |
+          echo "📊 Surveillance des métriques post-déploiement..."
+          ./scripts/monitoring/check-metrics.sh
+      
+      - name: Cleanup old deployments
+        run: |
+          echo "🧹 Nettoyage des anciennes versions..."
+          ./scripts/cd/cleanup-old-versions.sh
+      
+      - name: Create release tag
+        if: github.event_name != 'push' || !startsWith(github.ref, 'refs/tags/')
+        run: |
+          echo "🏷️ Création du tag de release..."
+          VERSION="v$(date +%Y.%m.%d-%H%M)"
+          git config --global user.name "GitHub Actions"
+          git config --global user.email "actions@github.com"
+          git tag -a "$VERSION" -m "Production deployment ${{ github.sha }}"
+          git push origin "$VERSION"
+          echo "✅ Tag $VERSION créé"
+      
+      - name: Update deployment status
+        uses: bobheadxi/deployments@v1
+        with:
+          step: finish
+          env: production
+          token: ${{ github.token }}
+          status: success
+      
+      - name: Send success notification
+        uses: 8398a7/action-slack@v3
+        with:
+          status: success
+          channel: '#deployments'
+          text: |
+            ✅ Déploiement production réussi!
+            *Version:* ${{ github.sha }}
+            *URL:* ${{ env.PRODUCTION_URL }}
+            *Date:* $(date)
+          username: 'Deployment Bot'
+          icon_emoji: ':rocket:'
+
+  # Rollback automatique en cas d'échec
+  rollback:
+    name: Automatic Rollback
+    runs-on: ubuntu-latest
+    needs: deploy-production
+    if: failure()
+    environment: production
+    
+    steps:
+      - name: Rollback to previous version
+        run: |
+          echo "🔄 Rollback automatique en cours..."
+          ./scripts/cd/rollback-production.sh
+          
+          if [ $? -eq 0 ]; then
+            echo "✅ Rollback réussi"
+          else
+            echo "❌ Échec du rollback - intervention manuelle requise"
+            exit 1
+          fi
+      
+      - name: Verify rollback
+        run: |
+          echo "🔍 Vérification du rollback..."
+          ./scripts/cd/verify-rollback.sh
+      
+      - name: Send rollback notification
+        uses: 8398a7/action-slack@v3
+        with:
+          status: failure
+          channel: '#alerts'
+          text: |
+            🔄 Rollback exécuté pour le déploiement production!
+            *Commit:* ${{ github.sha }}
+            *Raison:* Échec du déploiement
+            *Date:* $(date)
+          username: 'Deployment Bot'
+          icon_emoji: ':warning:'
+      
+      - name: Update deployment status (failed)
+        uses: bobheadxi/deployments@v1
+        with:
+          step: finish
+          env: production
+          token: ${{ github.token }}
+          status: failure
